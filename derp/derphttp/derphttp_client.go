@@ -716,12 +716,6 @@ func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tl
 }
 
 func (c *Client) dialContext(ctx context.Context, proto, addr string) (net.Conn, error) {
-	// A caller-provided dialer wins: SetURLDialer supplies one for URL clients,
-	// and tests supply one for region clients to exercise dialNode's family
-	// race without a real network.
-	if c.dialer != nil {
-		return c.dialer(ctx, proto, addr)
-	}
 	return netns.NewDialer(c.logf, c.netMon).DialContext(ctx, proto, addr)
 }
 
@@ -762,7 +756,15 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			}
 		}
 	}
+	return c.dialNodeWith(ctx, n, c.dialContext)
+}
 
+// dialNodeWith is dialNode's address-family race with the dial function
+// supplied: dialNode passes [Client.dialContext], and tests pass a stub so the
+// race can be exercised without a network.
+//
+// A node is only given dialNodeTimeout to connect.
+func (c *Client) dialNodeWith(ctx context.Context, n *tailcfg.DERPNode, dial func(ctx context.Context, proto, addr string) (net.Conn, error)) (net.Conn, error) {
 	type res struct {
 		proto string
 		c     net.Conn
@@ -808,7 +810,7 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			if n.DERPPort != 0 {
 				port = fmt.Sprint(n.DERPPort)
 			}
-			c, err := c.dialContext(ctx, proto, net.JoinHostPort(dst, port))
+			c, err := dial(ctx, proto, net.JoinHostPort(dst, port))
 			select {
 			case resc <- res{proto: proto, c: c, err: err}:
 			case <-ctx.Done():

@@ -75,23 +75,21 @@ func TestDialNodeErrorPreference(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &Client{
-				logf: t.Logf,
-				dialer: func(ctx context.Context, proto, addr string) (net.Conn, error) {
-					if proto == "tcp6" {
-						return nil, tt.v6Err
-					}
-					// The IPv4 leg lands second: the fast failure is the one
-					// the old first-error rule would have returned.
-					select {
-					case <-time.After(20 * time.Millisecond):
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
-					return nil, tt.v4Err
-				},
+			c := &Client{logf: t.Logf}
+			dial := func(ctx context.Context, proto, addr string) (net.Conn, error) {
+				if proto == "tcp6" {
+					return nil, tt.v6Err
+				}
+				// The IPv4 leg lands second: the fast failure is the one
+				// the old first-error rule would have returned.
+				select {
+				case <-time.After(20 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return nil, tt.v4Err
 			}
-			_, err := c.dialNode(context.Background(), dualStackTestNode())
+			_, err := c.dialNodeWith(context.Background(), dualStackTestNode(), dial)
 			if err == nil {
 				t.Fatal("dialNode succeeded; want an error")
 			}
@@ -112,18 +110,16 @@ func TestDialNodeErrorPreference(t *testing.T) {
 // The returned error then has to say both "we ran out of budget" and what the
 // family that did answer said.
 func TestDialNodeBudgetKeepsFamilyErrors(t *testing.T) {
-	c := &Client{
-		logf: t.Logf,
-		dialer: func(ctx context.Context, proto, addr string) (net.Conn, error) {
-			if proto == "tcp6" {
-				return nil, &net.OpError{Op: "dial", Net: proto, Err: syscall.ENETUNREACH}
-			}
-			<-ctx.Done() // never answers within the budget
-			return nil, ctx.Err()
-		},
+	c := &Client{logf: t.Logf}
+	dial := func(ctx context.Context, proto, addr string) (net.Conn, error) {
+		if proto == "tcp6" {
+			return nil, &net.OpError{Op: "dial", Net: proto, Err: syscall.ENETUNREACH}
+		}
+		<-ctx.Done() // never answers within the budget
+		return nil, ctx.Err()
 	}
 	start := time.Now()
-	_, err := c.dialNode(context.Background(), dualStackTestNode())
+	_, err := c.dialNodeWith(context.Background(), dualStackTestNode(), dial)
 	if err == nil {
 		t.Fatal("dialNode succeeded; want an error")
 	}
