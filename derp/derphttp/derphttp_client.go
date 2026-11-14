@@ -37,6 +37,7 @@ import (
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/health"
 	"tailscale.com/net/dnscache"
+	"tailscale.com/net/neterror"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/netx"
@@ -715,6 +716,12 @@ func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tl
 }
 
 func (c *Client) dialContext(ctx context.Context, proto, addr string) (net.Conn, error) {
+	// A caller-provided dialer wins: SetURLDialer supplies one for URL clients,
+	// and tests supply one for region clients to exercise dialNode's family
+	// race without a real network.
+	if c.dialer != nil {
+		return c.dialer(ctx, proto, addr)
+	}
 	return netns.NewDialer(c.logf, c.netMon).DialContext(ctx, proto, addr)
 }
 
@@ -757,8 +764,9 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 	}
 
 	type res struct {
-		c   net.Conn
-		err error
+		proto string
+		c     net.Conn
+		err   error
 	}
 	resc := make(chan res) // must be unbuffered
 	ctx, cancel := context.WithTimeout(ctx, dialNodeTimeout)
@@ -802,7 +810,7 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			}
 			c, err := c.dialContext(ctx, proto, net.JoinHostPort(dst, port))
 			select {
-			case resc <- res{c, err}:
+			case resc <- res{proto: proto, c: c, err: err}:
 			case <-ctx.Done():
 				if c != nil {
 					c.Close()
@@ -820,7 +828,7 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 		return nil, errors.New("both IPv4 and IPv6 are explicitly disabled for node")
 	}
 
-	var firstErr error
+	var attempts []dialAttempt
 	for {
 		select {
 		case res := <-resc:
@@ -828,16 +836,70 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			if res.err == nil {
 				return res.c, nil
 			}
-			if firstErr == nil {
-				firstErr = res.err
-			}
+			attempts = append(attempts, dialAttempt{proto: res.proto, err: res.err})
 			if nwait == 0 {
-				return nil, firstErr
+				return nil, dialNodeError(nil, attempts)
 			}
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			// The budget ran out with attempts still in flight. Report the
+			// budget, but keep whatever the families that did finish said:
+			// "deadline exceeded" alone hides that one family was refused and
+			// the other had no route.
+			if len(attempts) == 0 {
+				return nil, ctx.Err()
+			}
+			return nil, dialNodeError(ctx.Err(), attempts)
 		}
 	}
+}
+
+// dialAttempt is one address family's failure in dialNode's race.
+type dialAttempt struct {
+	proto string // "tcp4" or "tcp6"
+	err   error
+}
+
+// dialNodeError builds the error dialNode returns when every attempt failed.
+// ctxErr is non-nil when the dial budget ran out with attempts still in
+// flight; otherwise attempts is the complete set.
+//
+// The race used to return whichever family failed *first*, and the first
+// failure is almost always the least informative one: an IPv6 leg on a host
+// with an IPv6 stack but no IPv6 route fails instantly with ENETUNREACH, and
+// then owns every log line while the IPv4 leg — the one that timed out, or was
+// refused, and so the one that needs explaining — is never mentioned. This
+// prefers an error that says something about the path (a refusal, a timeout, a
+// TLS or admission rejection) over one that only says the family has no route,
+// and mentions the family it did not choose so nothing is thrown away.
+func dialNodeError(ctxErr error, attempts []dialAttempt) error {
+	chosen := -1
+	for i, a := range attempts {
+		if !neterror.IsRouteUnreachable(a.err) {
+			chosen = i
+			break
+		}
+	}
+	if chosen == -1 {
+		chosen = 0
+	}
+	primary := attempts[chosen].err
+	if ctxErr != nil {
+		primary = ctxErr
+	}
+	if len(attempts) == 1 && ctxErr == nil {
+		return primary
+	}
+	var others []string
+	for i, a := range attempts {
+		if i == chosen && ctxErr == nil {
+			continue
+		}
+		others = append(others, fmt.Sprintf("%s: %v", a.proto, a.err))
+	}
+	if len(others) == 0 {
+		return primary
+	}
+	return fmt.Errorf("%w (also tried %s)", primary, strings.Join(others, "; "))
 }
 
 func firstStr(a, b string) string {

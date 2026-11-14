@@ -271,6 +271,17 @@ type Client struct {
 	lastFull time.Time             // time of last full (non-incremental) report
 	curState *reportState          // non-nil if we're in a call to GetReport
 	resolver *dnscache.Resolver    // only set if UseDNSCache is true
+
+	// familiesUnreachable carries a report's finding that the kernel has no
+	// route for an address family into the next probe plan, so a cycle does
+	// not repeat a probe that can only fail (an index into this is an
+	// addrFamily). It is cleared when the interface state changes and on
+	// every full report: a stale verdict must never hide a family that came
+	// back, and a network change is exactly the event that could bring it
+	// back. familiesUnreachableIfState is the interface state the verdicts
+	// were formed under.
+	familiesUnreachable        [numFamilies]bool
+	familiesUnreachableIfState *netmon.State
 }
 
 func (c *Client) enoughRegions() int {
@@ -283,6 +294,52 @@ func (c *Client) enoughRegions() int {
 		return 100
 	}
 	return 3
+}
+
+// availableFamilies returns the address families the next probe plan should
+// include. A family the previous report found no route for is left out until
+// the interface state changes or a full report re-tests it; full is whether
+// the report being planned is a full one.
+func (c *Client) availableFamilies(ifState *netmon.State, full bool) [numFamilies]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var unusable [numFamilies]bool
+	if !full && c.familiesUnreachableIfState == ifState {
+		unusable = c.familiesUnreachable
+	}
+	var avail [numFamilies]bool
+	for fam := range numFamilies {
+		avail[fam] = !unusable[fam]
+	}
+	return avail
+}
+
+// recordFamilyAvailability folds a finished report into the next plan: a
+// family that answered is probed again immediately, a family the kernel has
+// no route for is skipped until the verdict goes stale, and a family this
+// report did not plan (so learned nothing about) keeps whatever was known.
+func (c *Client) recordFamilyAvailability(rs *reportState, ifState *netmon.State, full bool) {
+	rs.mu.Lock()
+	unreachable := rs.unreachable
+	ipv4, ipv6 := rs.report.IPv4, rs.report.IPv6
+	rs.mu.Unlock()
+
+	worked := [numFamilies]bool{familyV4: ipv4, familyV6: ipv6}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if full || c.familiesUnreachableIfState != ifState {
+		c.familiesUnreachable = [numFamilies]bool{}
+		c.familiesUnreachableIfState = ifState
+	}
+	for fam := range numFamilies {
+		switch {
+		case worked[fam]:
+			c.familiesUnreachable[fam] = false
+		case unreachable[fam]:
+			c.familiesUnreachable[fam] = true
+		}
+	}
 }
 
 func (c *Client) logf(format string, a ...any) {
@@ -371,6 +428,32 @@ func (p probeProto) String() string {
 		return "https"
 	}
 	return "?"
+}
+
+// addrFamily is an IP address family, used to key the per-report bookkeeping
+// that tells an unavailable family apart from a failing path.
+type addrFamily int
+
+const (
+	familyV4 addrFamily = iota
+	familyV6
+	numFamilies
+)
+
+// family is the address family p probes.
+func (p probeProto) family() addrFamily {
+	if p == probeIPv6 {
+		return familyV6
+	}
+	return familyV4
+}
+
+// String returns "IPv4" or "IPv6", for log lines an operator reads.
+func (f addrFamily) String() string {
+	if f == familyV6 {
+		return "IPv6"
+	}
+	return "IPv4"
 }
 
 type probe struct {
@@ -598,6 +681,36 @@ func nodeMight6(n *tailcfg.DERPNode) bool {
 
 }
 
+// omitUnavailableFamilies removes probes whose address family avail marks as
+// unavailable (avail is indexed by addrFamily, as [Client.availableFamilies]
+// returns it). A family the host has no route for is not a family worth
+// spending probes on: every send fails before the packet leaves the host, so
+// the only thing those probes produce is the appearance of a blocked path.
+//
+// A family is only omitted while its "no route" verdict is current, and never
+// when that would leave no families at all: a host that has lost both routes
+// needs its probes, because "UDP is blocked" must not be reported on no
+// evidence.
+func omitUnavailableFamilies(plan probePlan, avail [numFamilies]bool) probePlan {
+	if len(plan) == 0 || (avail[familyV4] && avail[familyV6]) || (!avail[familyV4] && !avail[familyV6]) {
+		return plan
+	}
+	out := make(probePlan, len(plan))
+	for name, probes := range plan {
+		kept := make([]probe, 0, len(probes))
+		for _, p := range probes {
+			if !avail[p.proto.family()] {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) > 0 {
+			out[name] = kept
+		}
+	}
+	return out
+}
+
 // nodeMight4 reports whether n might reply to STUN over IPv4 based on
 // its config alone, without DNS lookups. It only returns false if
 // it's not explicitly disabled.
@@ -623,6 +736,26 @@ type reportState struct {
 	inFlight map[stun.TxID]func(netip.AddrPort) // called without c.mu held
 	gotEP4   netip.AddrPort
 	timers   []*time.Timer
+
+	// unreachable records, per family, that the kernel refused to route a
+	// probe with ENETUNREACH/EHOSTUNREACH. Such a family is *unavailable*,
+	// not failed: it never put a packet on the wire, so it says nothing
+	// about the path, and it must not clear what the other family found.
+	unreachable [numFamilies]bool
+}
+
+// noteFamilyUnreachable records that the kernel has no route for proto's
+// address family, and returns whether this was the first time this report saw
+// it. The caller stops probing the family once it is known to be unavailable.
+func (rs *reportState) noteFamilyUnreachable(proto probeProto) (first bool) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	fam := proto.family()
+	if rs.unreachable[fam] {
+		return false
+	}
+	rs.unreachable[fam] = true
+	return true
 }
 
 func (rs *reportState) anyUDP() bool {
@@ -645,6 +778,14 @@ func (rs *reportState) haveRegionLatency(regionID tailcfg.DERPRegionID) bool {
 func (rs *reportState) probeWouldHelp(probe probe, node *tailcfg.DERPNode) bool {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+
+	// If this report has already learned that the kernel has no route for the
+	// probe's family, another probe can only fail the same way. Skipping it
+	// is what lets the report finish on the strength of the family that does
+	// work instead of waiting out the STUN budget.
+	if rs.unreachable[probe.proto.family()] {
+		return false
+	}
 
 	// If the probe is for a region we don't yet know about, that
 	// would help.
@@ -941,6 +1082,7 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 	var plan probePlan
 	if buildfeatures.HasNATTraversal && (opts == nil || !opts.OnlyTCP443) {
 		plan = makeProbePlan(dm, ifState, last, preferredDERP)
+		plan = omitUnavailableFamilies(plan, c.availableFamilies(ifState, doFull))
 	}
 
 	// If we're doing a full probe, also check for a captive portal. We
@@ -1059,6 +1201,11 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 
 	// Wait for captive portal check before finishing the report.
 	<-captivePortalDone
+
+	// Carry "this family has no route" into the next probe plan, and drop the
+	// verdict for a family that just worked. doFull and ifState are the
+	// bounds of the verdict's usefulness.
+	c.recordFamilyAvailability(rs, ifState, doFull)
 
 	return c.finishAndStoreReport(rs, dm), nil
 }
@@ -1641,6 +1788,26 @@ func (rs *reportState) runProbe(ctx context.Context, dm *tailcfg.DERPMap, probe 
 	}
 
 	n, err := rs.c.SendPacket(req, addr)
+	if neterror.IsRouteUnreachable(err) {
+		// The kernel never put the packet on the wire: this host has no route
+		// for the probe's address family (a stack with no egress is the usual
+		// reason). Treat the family as unavailable rather than the path as
+		// failed. That means three things, in order of importance:
+		//
+		//   - nothing the other family found is touched: not UDP, not IPv4 or
+		//     IPv6, not the region latencies, not the preferred DERP;
+		//   - the rest of this family's probes are dropped, so a report cannot
+		//     spend its whole budget failing to send, and cannot read as
+		//     "UDP is blocked" when one family works;
+		//   - the log names the family and the reason, so an operator reads
+		//     "IPv6 is unavailable" instead of a bare dial error and is not
+		//     sent looking for a network fault that is not there.
+		if first := rs.noteFamilyUnreachable(probe.proto); first {
+			c.logf("netcheck: %v is unavailable on this host (%v); treating the address family as unreachable, not the path as failed", probe.proto.family(), err)
+		}
+		cancelSet()
+		return
+	}
 	if n == len(req) && err == nil || neterror.TreatAsLostUDP(err) {
 		rs.mu.Lock()
 		switch probe.proto {

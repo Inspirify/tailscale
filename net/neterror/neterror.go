@@ -41,6 +41,29 @@ func TreatAsLostUDP(err error) bool {
 	return false
 }
 
+// routeUnreachableErrs is the set of errors that mean "this host has no route
+// to the destination", populated once by the platform's init function.
+var routeUnreachableErrs []error
+
+// IsRouteUnreachable reports whether err says the host has no route to the
+// destination: ENETUNREACH ("network is unreachable") or EHOSTUNREACH ("no
+// route to host").
+//
+// It is a statement about the sending host, not about the path: the packet was
+// never put on the wire, so no peer had a chance to answer, and nothing was
+// lost. The usual cause is an address family the host has a stack for but no
+// route over — a container with ::1 and no IPv6 egress is the canonical case —
+// which is why callers should treat that address family as unavailable rather
+// than the path as failed. Contrast TreatAsLostUDP, which is a lost packet.
+func IsRouteUnreachable(err error) bool {
+	for _, target := range routeUnreachableErrs {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 var packetWasTruncated func(error) bool // non-nil on Windows at least
 
 // PacketWasTruncated reports whether err indicates truncation but the RecvFrom

@@ -13,6 +13,14 @@ import (
 	"syscall"
 )
 
+func init() {
+	// The kernel's two "this packet never left" errors. See IsRouteUnreachable.
+	routeUnreachableErrs = append(routeUnreachableErrs,
+		syscall.ENETUNREACH,
+		syscall.EHOSTUNREACH,
+	)
+}
+
 // Reports whether err resulted from reading or writing to a closed or broken pipe.
 func IsClosedPipeError(err error) bool {
 	// 232 is Windows error code ERROR_NO_DATA, "The pipe is being closed".
