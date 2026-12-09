@@ -138,6 +138,12 @@ func isTailscaleInterface(ifaceIdx uint32) (bool, error) {
 		return false, err
 	}
 
+	// Oaken patch (OM-1309): the embedding process's own adapters are
+	// excluded by LUID (netmon.ExcludeAdapterLUID), not by description.
+	if netmon.AdapterExcluded(ifaceLUID) {
+		return true, nil
+	}
+
 	result := iface.Type == winipcfg.IfTypePropVirtual &&
 		strings.Contains(iface.Description(), tsconst.WintunInterfaceDesc)
 	return result, nil

@@ -113,6 +113,11 @@ func NonTailscaleMTUs() (map[winipcfg.LUID]uint32, error) {
 }
 
 func notTailscaleInterface(iface *winipcfg.IPAdapterAddresses) bool {
+	// Oaken patch (OM-1309): the embedding process's own adapters are
+	// excluded by LUID (ExcludeAdapterLUID), not by description.
+	if AdapterExcluded(iface.LUID) {
+		return false
+	}
 	// TODO(bradfitz): do this without the Description method's
 	// utf16-to-string allocation. But at least we only do it for
 	// the virtual interfaces, for which there won't be many.
