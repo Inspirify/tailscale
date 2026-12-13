@@ -160,6 +160,7 @@ type Conn struct {
 	// struct. Initialized once at construction, then constant.
 
 	eventBus               *eventbus.Bus
+	staticPeers            map[key.NodePublic]struct{}
 	eventClient            *eventbus.Client
 	logf                   logger.Logf
 	epFunc                 func([]tailcfg.Endpoint)
@@ -460,6 +461,13 @@ type Options struct {
 	// Zero means to pick one automatically.
 	Port uint16
 
+	// StaticPeers lists peers whose discovery is suppressed and whose
+	// configured endpoint is trusted directly (Oaken ADR-031). The endpoint is
+	// trusted for staticPeerTrustDuration at start and renewed only by a
+	// packet arriving from that address; DERP stays the fallback when the
+	// window expires.
+	StaticPeers []key.NodePublic
+
 	// EndpointsFunc optionally provides a func to be called when
 	// endpoints change. The called func does not own the slice.
 	EndpointsFunc func([]tailcfg.Endpoint)
@@ -642,6 +650,12 @@ func NewConn(opts Options) (*Conn, error) {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
 	c.eventBus = opts.EventBus
+	if len(opts.StaticPeers) > 0 {
+		c.staticPeers = make(map[key.NodePublic]struct{}, len(opts.StaticPeers))
+		for _, k := range opts.StaticPeers {
+			c.staticPeers[k] = struct{}{}
+		}
+	}
 	c.port.Store(uint32(opts.Port))
 	c.controlKnobs = opts.ControlKnobs
 	if runtime.GOOS == "linux" && c.controlKnobs != nil {
@@ -1807,6 +1821,12 @@ func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, healthItem *health.ReceiveFu
 	}
 }
 
+// staticPeer reports whether a peer's discovery is suppressed (ADR-031).
+func (c *Conn) staticPeer(k key.NodePublic) bool {
+	_, ok := c.staticPeers[k]
+	return ok
+}
+
 // looksLikeInitiationMsg returns true if b looks like a WireGuard initiation
 // message, otherwise it returns false.
 func looksLikeInitiationMsg(b []byte) bool {
@@ -1901,6 +1921,9 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 	now := mono.Now()
 	ep.lastRecvUDPAny.StoreAtomic(now)
 	connNoted := ep.noteRecvActivity(src, now)
+	if c.staticPeer(ep.publicKey) {
+		ep.noteStaticRecv(src.ap, now)
+	}
 	if buildfeatures.HasNetLog {
 		if update := c.connCounter.Load(); update != nil {
 			update(0, netip.AddrPortFrom(ep.nodeAddr, 0), ipp, 1, geneveInclusivePacketLen, true)

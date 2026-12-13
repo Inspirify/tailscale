@@ -1424,6 +1424,13 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 	if debugNeverDirectUDP() {
 		return // skip when direct UDP is disabled
 	}
+	if de.c.staticPeer(de.publicKey) {
+		// Oaken (ADR-031): a static peer gets no discovery traffic at all —
+		// no six-byte disco magic leaves for it. Its configured endpoint is
+		// trusted directly (setEndpointsLocked) and renewed by inbound
+		// packets from that address (noteStaticRecv).
+		return
+	}
 	de.lastFullPing = now
 	var sentAny bool
 	for ep, st := range de.endpointState {
@@ -1759,6 +1766,21 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 	de.relayCapable = capVerIsRelayCapable(n.Cap())
 }
 
+// staticPeerTrustDuration is how long a static peer's configured endpoint is
+// trusted before DERP is tried alongside it (ADR-031).
+const staticPeerTrustDuration = 10 * time.Second
+
+// noteStaticRecv renews a static peer's trust when a packet arrives from the
+// configured endpoint. A packet over DERP does not renew it: the relay proves
+// the peer is alive, not that the direct path works.
+func (de *endpoint) noteStaticRecv(src netip.AddrPort, now mono.Time) {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	if de.bestAddr.isDirect() && de.bestAddr.epAddr.ap == src {
+		de.trustBestAddrUntil = now.Add(staticPeerTrustDuration)
+	}
+}
+
 func (de *endpoint) setEndpointsLocked(eps interface {
 	All() iter.Seq2[int, netip.AddrPort]
 }) {
@@ -1796,6 +1818,18 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 	for ep, st := range de.endpointState {
 		if st.shouldDeleteLocked() {
 			de.deleteEndpointLocked("updateFromNode", ep)
+		}
+	}
+
+	// Oaken (ADR-031): with discovery suppressed, a static peer's direct path
+	// would never be trusted, so every packet would go to DERP. Trust the
+	// configured endpoint instead; the window is renewed by traffic from the
+	// address and expires into the normal dual-send fallback.
+	if de.c.staticPeer(de.publicKey) && !de.bestAddr.isDirect() {
+		for _, ipp := range newIpps {
+			de.setBestAddrLocked(addrQuality{epAddr: epAddr{ap: ipp}})
+			de.trustBestAddrUntil = mono.Now().Add(staticPeerTrustDuration)
+			break
 		}
 	}
 }

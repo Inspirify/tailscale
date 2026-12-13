@@ -231,6 +231,10 @@ type Config struct {
 	// it. Oaken's fork uses it to install an obfuscated transport under
 	// WireGuard (ADR-031); with it nil, packets are plain WireGuard.
 	WrapBind func(conn.Bind) conn.Bind
+	// StaticPeers lists peers whose discovery is suppressed and whose
+	// configured endpoint is trusted directly (Oaken ADR-031).
+	StaticPeers []key.NodePublic
+
 	// ListenPort is the port on which the engine will listen.
 	// If zero, a port is automatically selected.
 	ListenPort uint16
@@ -432,6 +436,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		e.RequestStatus()
 	}
 	magicsockOpts := magicsock.Options{
+		StaticPeers:    conf.StaticPeers,
 		EventBus:       e.eventBus,
 		Logf:           logf,
 		Port:           conf.ListenPort,

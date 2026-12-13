@@ -17,6 +17,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
 	"tailscale.com/util/ringlog"
 )
 
@@ -1255,4 +1256,40 @@ func TestChangedActiveDiscoLocked(t *testing.T) {
 			t.Error("lastUDPRelayPathDiscovery not reset to zero")
 		}
 	})
+}
+
+// Oaken (ADR-031): a static peer's discovery is suppressed, its configured
+// endpoint is trusted at start, and only traffic from that address renews it.
+func TestStaticPeerDiscovery(t *testing.T) {
+	peer := key.NewNode().Public()
+	c := &Conn{
+		logf:        logger.Discard,
+		staticPeers: map[key.NodePublic]struct{}{peer: {}},
+	}
+	de := &endpoint{c: c, publicKey: peer}
+	now := mono.Now()
+
+	// sendDiscoPingsLocked sets lastFullPing after the early return; a static
+	// peer never gets there, so nothing was pinged.
+	de.sendDiscoPingsLocked(now, true)
+	if !de.lastFullPing.IsZero() {
+		t.Fatal("a static peer was pinged")
+	}
+
+	direct := netip.MustParseAddrPort("203.0.113.7:51820")
+	de.bestAddr = addrQuality{epAddr: epAddr{ap: direct}}
+
+	// Traffic from the configured address renews the window.
+	de.noteStaticRecv(direct, now)
+	if got := de.trustBestAddrUntil.Sub(now); got != staticPeerTrustDuration {
+		t.Fatalf("trust window = %v, want %v", got, staticPeerTrustDuration)
+	}
+
+	// Traffic from anywhere else does not.
+	stale := now.Add(-time.Hour)
+	de.trustBestAddrUntil = stale
+	de.noteStaticRecv(netip.MustParseAddrPort("203.0.113.99:51820"), now)
+	if de.trustBestAddrUntil != stale {
+		t.Fatal("a packet from an unconfigured address renewed trust")
+	}
 }

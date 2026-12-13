@@ -207,6 +207,7 @@ import (
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/tsd"
 	"tailscale.com/types/bools"
+	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/nettype"
@@ -335,6 +336,10 @@ type Server struct {
 	//
 	// This field must be set before calling Start.
 	Tun tun.Device
+
+	// StaticPeers lists peers whose discovery is suppressed and whose
+	// configured endpoint is trusted directly (Oaken ADR-031).
+	StaticPeers []key.NodePublic
 
 	// WrapBind, if non-nil, wraps the WireGuard bind before the engine's
 	// device sees it. Oaken uses it for the obfuscated transport (ADR-031):
@@ -927,6 +932,7 @@ func (s *Server) start() (reterr error) {
 		SetSubsystem:  sys.Set,
 		ControlKnobs:  sys.ControlKnobs(),
 		WrapBind:      s.WrapBind,
+		StaticPeers:   s.StaticPeers,
 		HealthTracker: sys.HealthTracker.Get(),
 		ExtraRootCAs:  sys.ExtraRootCAs,
 		Metrics:       sys.UserMetricsRegistry(),
