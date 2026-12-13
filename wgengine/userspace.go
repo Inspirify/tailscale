@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
+	"github.com/tailscale/wireguard-go/conn"
 	"github.com/tailscale/wireguard-go/device"
 	"github.com/tailscale/wireguard-go/tun"
 	"go4.org/mem"
@@ -226,6 +227,10 @@ type Config struct {
 	// If nil, defaults are used.
 	ControlKnobs *controlknobs.Knobs
 
+	// WrapBind, if non-nil, wraps the WireGuard bind before the device sees
+	// it. Oaken's fork uses it to install an obfuscated transport under
+	// WireGuard (ADR-031); with it nil, packets are plain WireGuard.
+	WrapBind func(conn.Bind) conn.Bind
 	// ListenPort is the port on which the engine will listen.
 	// If zero, a port is automatically selected.
 	ListenPort uint16
@@ -516,7 +521,11 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 
 	// wgdev takes ownership of tundev, will close it when closed.
 	e.logf("Creating WireGuard device...")
-	e.wgdev = wgcfg.NewDevice(e.tundev, e.magicConn.Bind(), e.wgLogger.DeviceLogger)
+	wgBind := e.magicConn.Bind()
+	if conf.WrapBind != nil {
+		wgBind = conf.WrapBind(wgBind)
+	}
+	e.wgdev = wgcfg.NewDevice(e.tundev, wgBind, e.wgLogger.DeviceLogger)
 	closePool.addFunc(e.wgdev.Close)
 	closePool.addFunc(func() {
 		if err := e.magicConn.Close(); err != nil {

@@ -174,6 +174,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tailscale/wireguard-go/conn"
 	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/client/local"
 	"tailscale.com/control/controlclient"
@@ -334,6 +335,12 @@ type Server struct {
 	//
 	// This field must be set before calling Start.
 	Tun tun.Device
+
+	// WrapBind, if non-nil, wraps the WireGuard bind before the engine's
+	// device sees it. Oaken uses it for the obfuscated transport (ADR-031):
+	// the wrapper frames packets for a peer whose profile it knows, and
+	// passes everything else through untouched.
+	WrapBind func(conn.Bind) conn.Bind
 
 	// ForwardUnhandledFlows, if true, lets a flow to an address outside the
 	// tailnet that no listener handles be forwarded to the host network by
@@ -919,6 +926,7 @@ func (s *Server) start() (reterr error) {
 		Dialer:        s.dialer,
 		SetSubsystem:  sys.Set,
 		ControlKnobs:  sys.ControlKnobs(),
+		WrapBind:      s.WrapBind,
 		HealthTracker: sys.HealthTracker.Get(),
 		ExtraRootCAs:  sys.ExtraRootCAs,
 		Metrics:       sys.UserMetricsRegistry(),
