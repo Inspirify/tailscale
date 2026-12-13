@@ -879,6 +879,16 @@ func (de *endpoint) heartbeat() {
 	}
 	de.heartBeatTimer = nil
 
+	if de.c.staticPeer(de.publicKey) {
+		// Oaken (ADR-031): a static peer gets no discovery traffic at all —
+		// and the heartbeat's path keep-alive is a disco ping, which is
+		// exactly what is being suppressed. The trust window and the
+		// dual-send fallback stand in for it, so keep the timer and skip
+		// everything else.
+		de.heartBeatTimer = time.AfterFunc(heartbeatInterval, de.heartbeat)
+		return
+	}
+
 	if de.heartbeatDisabled {
 		// If control override to disable heartBeatTimer set, return early.
 		return
